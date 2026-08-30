@@ -31,11 +31,12 @@ import DataZoomModel from './DataZoomModel';
 import { AxisBaseModel } from '../../coord/AxisBaseModel';
 import { getAxisMainType, isCoordSupported, DataZoomAxisDimension } from './helper';
 import { ensureExtentAscSimply, SINGLE_REFERRING } from '../../util/model';
-import { isOrdinalScale, isTimeScale } from '../../scale/helper';
+import { isLogScale, isOrdinalScale, isTimeScale } from '../../scale/helper';
 import {
     AXIS_EXTENT_INFO_BUILD_FROM_DATA_ZOOM, scaleRawExtentInfoCreate,
     ScaleRawExtentResultForZoom,
 } from '../../coord/scaleRawExtentInfo';
+import { SCALE_MAPPER_DEPTH_OUT_OF_BREAK } from '../../scale/scaleMapper';
 
 
 interface MinMaxSpan {
@@ -159,9 +160,16 @@ class AxisProxy {
         const dataExtent = this._extent;
         const axis = this.getAxisModel().axis;
         const scale = axis.scale;
+        const isScaleLog = isLogScale(scale);
         const dataZoomModel = this._dataZoomModel;
         const rangePropMode = dataZoomModel.getRangePropMode();
         const percentExtent = [0, 100];
+        const dataExtentInScale = isScaleLog
+            ? [
+                scale.transformIn(dataExtent[0], {depth: SCALE_MAPPER_DEPTH_OUT_OF_BREAK}),
+                scale.transformIn(dataExtent[1], {depth: SCALE_MAPPER_DEPTH_OUT_OF_BREAK})
+            ]
+            : dataExtent;
         const percentWindow = [] as unknown as [number, number];
         const valueWindow = [] as unknown as [number, number];
         let hasPropModeValue;
@@ -200,7 +208,7 @@ class AxisProxy {
 
             if (rangePropMode[idx] === 'percent') {
                 boundPercent == null && (boundPercent = percentExtent[idx]);
-                boundValue = linearMap(boundPercent, percentExtent, dataExtent);
+                boundValue = mapPercentToValue(boundPercent);
                 needRound[idx] = true;
             }
             else {
@@ -219,7 +227,7 @@ class AxisProxy {
                 // Calculating `percent` from `value` may be not accurate, because
                 // This calculation can not be inverted, because all of values that
                 // are overflow the `dataExtent` will be calculated to percent '100%'
-                boundPercent = linearMap(boundValue, dataExtent, percentExtent);
+                boundPercent = mapValueToPercent(boundValue);
             }
 
             // fallback to extent start/end when parsed value or percent is invalid
@@ -248,14 +256,13 @@ class AxisProxy {
         //  (Currently using `minValueSpan/maxValueSpan`.)
         const spans = this._minMaxSpan;
         hasPropModeValue
-            ? restrictSet(valueWindow, percentWindow, dataExtent, percentExtent, false)
-            : restrictSet(percentWindow, valueWindow, percentExtent, dataExtent, true);
+            ? restrictSet(valueWindow, percentWindow, dataExtent, false)
+            : restrictSet(percentWindow, valueWindow, percentExtent, true);
 
         function restrictSet(
             fromWindow: number[],
             toWindow: number[],
             fromExtent: number[],
-            toExtent: number[],
             toValue: boolean
         ) {
             const suffix = toValue ? 'Span' : 'ValueSpan';
@@ -265,9 +272,10 @@ class AxisProxy {
                 spans['max' + suffix as 'maxSpan' | 'maxValueSpan']
             );
             for (let i = 0; i < 2; i++) {
-                toWindow[i] = linearMap(fromWindow[i], fromExtent, toExtent, true);
+                toWindow[i] = toValue
+                    ? mapPercentToValue(fromWindow[i], true)
+                    : mapValueToPercent(fromWindow[i], true);
                 if (toValue) {
-                    toWindow[i] = toWindow[i];
                     needRound[i] = true;
                 }
             }
@@ -317,8 +325,8 @@ class AxisProxy {
         ensureExtentAscSimply(valueWindow);
 
         const percentInvertedWindow = [
-            linearMap(valueWindow[0], dataExtent, percentExtent, true),
-            linearMap(valueWindow[1], dataExtent, percentExtent, true),
+            mapValueToPercent(valueWindow[0], true),
+            mapValueToPercent(valueWindow[1], true),
         ] as [number, number];
         ensureExtentAscSimply(percentInvertedWindow);
 
@@ -328,6 +336,20 @@ class AxisProxy {
             percentInverted: percentInvertedWindow,
             valuePrecision: precision,
         };
+
+        function mapPercentToValue(percent: number, clamp?: boolean): number {
+            const valueInScale = linearMap(percent, percentExtent, dataExtentInScale, clamp);
+            return isScaleLog
+                ? scale.transformOut(valueInScale, {depth: SCALE_MAPPER_DEPTH_OUT_OF_BREAK})
+                : valueInScale;
+        }
+
+        function mapValueToPercent(value: number, clamp?: boolean): number {
+            const valueInScale = isScaleLog
+                ? scale.transformIn(value, {depth: SCALE_MAPPER_DEPTH_OUT_OF_BREAK})
+                : value;
+            return linearMap(valueInScale, dataExtentInScale, percentExtent, clamp);
+        }
     }
 
     /**
@@ -475,6 +497,14 @@ class AxisProxy {
         const minMaxSpan = this._minMaxSpan = {} as MinMaxSpan;
         const dataZoomModel = this._dataZoomModel;
         const dataExtent = this._extent;
+        const scale = this.getAxisModel().axis.scale;
+        const isScaleLog = isLogScale(scale);
+        const dataExtentInScale = isScaleLog
+            ? [
+                scale.transformIn(dataExtent[0], {depth: SCALE_MAPPER_DEPTH_OUT_OF_BREAK}),
+                scale.transformIn(dataExtent[1], {depth: SCALE_MAPPER_DEPTH_OUT_OF_BREAK})
+            ]
+            : dataExtent;
 
         each(['min', 'max'], function (minMax) {
             let percentSpan = dataZoomModel.get(minMax + 'Span' as 'minSpan' | 'maxSpan');
@@ -484,13 +514,20 @@ class AxisProxy {
             // minValueSpan and maxValueSpan has higher priority than minSpan and maxSpan
             if (valueSpan != null) {
                 percentSpan = linearMap(
-                    dataExtent[0] + valueSpan, dataExtent, [0, 100], true
+                    isScaleLog
+                        ? scale.transformIn(
+                            dataExtent[0] + valueSpan,
+                            {depth: SCALE_MAPPER_DEPTH_OUT_OF_BREAK}
+                        )
+                        : dataExtent[0] + valueSpan,
+                    dataExtentInScale, [0, 100], true
                 );
             }
             else if (percentSpan != null) {
-                valueSpan = linearMap(
-                    percentSpan, [0, 100], dataExtent, true
-                ) - dataExtent[0];
+                const valueInScale = linearMap(percentSpan, [0, 100], dataExtentInScale, true);
+                valueSpan = (isScaleLog
+                    ? scale.transformOut(valueInScale, {depth: SCALE_MAPPER_DEPTH_OUT_OF_BREAK})
+                    : valueInScale) - dataExtent[0];
             }
 
             minMaxSpan[minMax + 'Span' as 'minSpan' | 'maxSpan'] = percentSpan;
