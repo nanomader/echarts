@@ -268,8 +268,8 @@ class AxisProxy {
             const suffix = toValue ? 'Span' : 'ValueSpan';
             sliderMove(
                 0, fromWindow, fromExtent, 'all',
-                spans['min' + suffix as 'minSpan' | 'minValueSpan'],
-                spans['max' + suffix as 'maxSpan' | 'maxValueSpan']
+                getSpan('min'),
+                getSpan('max')
             );
             for (let i = 0; i < 2; i++) {
                 toWindow[i] = toValue
@@ -280,6 +280,30 @@ class AxisProxy {
                 }
             }
             ensureExtentAscSimply(toWindow);
+
+            function getSpan(minMax: 'min' | 'max'): number {
+                const span = spans[minMax + suffix as 'minSpan' | 'maxSpan' | 'minValueSpan' | 'maxValueSpan'];
+                if (span != null || !isScaleLog) {
+                    return span;
+                }
+
+                if (toValue) {
+                    const valueSpan = spans[minMax + 'ValueSpan' as 'minValueSpan' | 'maxValueSpan'];
+                    if (valueSpan != null) {
+                        const startPercent = mathMin(percentExtent[1], mathMax(percentExtent[0], fromWindow[0]));
+                        const startValue = mapPercentToValue(startPercent, true);
+                        return mapValueToPercent(startValue + valueSpan, true) - startPercent;
+                    }
+                }
+                else {
+                    const percentSpan = spans[minMax + 'Span' as 'minSpan' | 'maxSpan'];
+                    if (percentSpan != null) {
+                        const startValue = mathMin(dataExtent[1], mathMax(dataExtent[0], fromWindow[0]));
+                        const startPercent = mapValueToPercent(startValue, true);
+                        return mapPercentToValue(startPercent + percentSpan, true) - startValue;
+                    }
+                }
+            }
         }
 
         // - In 'time' and 'ordinal' scale, rounding by 0 is required.
@@ -499,35 +523,22 @@ class AxisProxy {
         const dataExtent = this._extent;
         const scale = this.getAxisModel().axis.scale;
         const isScaleLog = isLogScale(scale);
-        const dataExtentInScale = isScaleLog
-            ? [
-                scale.transformIn(dataExtent[0], {depth: SCALE_MAPPER_DEPTH_OUT_OF_BREAK}),
-                scale.transformIn(dataExtent[1], {depth: SCALE_MAPPER_DEPTH_OUT_OF_BREAK})
-            ]
-            : dataExtent;
 
         each(['min', 'max'], function (minMax) {
             let percentSpan = dataZoomModel.get(minMax + 'Span' as 'minSpan' | 'maxSpan');
             let valueSpan = dataZoomModel.get(minMax + 'ValueSpan' as 'minValueSpan' | 'maxValueSpan');
-            valueSpan != null && (valueSpan = this.getAxisModel().axis.scale.parse(valueSpan));
+            valueSpan != null && (valueSpan = scale.parse(valueSpan));
 
             // minValueSpan and maxValueSpan has higher priority than minSpan and maxSpan
             if (valueSpan != null) {
-                percentSpan = linearMap(
-                    isScaleLog
-                        ? scale.transformIn(
-                            dataExtent[0] + valueSpan,
-                            {depth: SCALE_MAPPER_DEPTH_OUT_OF_BREAK}
-                        )
-                        : dataExtent[0] + valueSpan,
-                    dataExtentInScale, [0, 100], true
-                );
+                percentSpan = isScaleLog
+                    ? null
+                    : linearMap(dataExtent[0] + valueSpan, dataExtent, [0, 100], true);
             }
             else if (percentSpan != null) {
-                const valueInScale = linearMap(percentSpan, [0, 100], dataExtentInScale, true);
-                valueSpan = (isScaleLog
-                    ? scale.transformOut(valueInScale, {depth: SCALE_MAPPER_DEPTH_OUT_OF_BREAK})
-                    : valueInScale) - dataExtent[0];
+                valueSpan = isScaleLog
+                    ? null
+                    : linearMap(percentSpan, [0, 100], dataExtent, true) - dataExtent[0];
             }
 
             minMaxSpan[minMax + 'Span' as 'minSpan' | 'maxSpan'] = percentSpan;

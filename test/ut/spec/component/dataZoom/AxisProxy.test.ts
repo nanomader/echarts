@@ -79,24 +79,29 @@ describe('dataZoom/AxisProxy', function () {
     });
 
     it('applies percentage span constraints in logarithmic scale space', function () {
-        const axisProxy = createDataZoomChart('log', {start: 0, end: 25, minSpan: 50});
+        const axisProxy = createDataZoomChart('log', {
+            startValue: 1000,
+            endValue: 1100,
+            minSpan: 25
+        });
         const window = axisProxy.getWindow();
 
-        expect(window.percent).toEqual([0, 50]);
-        expect(window.value[0]).toBe(1);
-        expect(window.value[1]).toBeCloseTo(100, 10);
+        expect(window.percent).toEqual([75, 100]);
+        expect(window.value).toEqual([1000, 10000]);
     });
 
     it('preserves additive value span constraints', function () {
         const axisProxy = createDataZoomChart('log', {
-            startValue: 1,
-            endValue: 10,
-            minValueSpan: 999
+            start: 75,
+            end: 100,
+            maxValueSpan: 999
         });
         const window = axisProxy.getWindow();
 
-        expect(window.value).toEqual([1, 1000]);
-        expect(window.percent).toEqual([0, 75]);
+        expect(window.value[0]).toBe(1000);
+        expect(window.value[1]).toBeCloseTo(1999, 10);
+        expect(window.percent[0]).toBe(75);
+        expect(window.percent[1]).toBeLessThan(100);
     });
 
     it('keeps arithmetic mapping for non-logarithmic axes', function () {
