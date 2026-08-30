@@ -19,7 +19,8 @@
 
 import {clone, defaults, each, map} from 'zrender/src/core/util';
 import {
-    asc, getAcceptableTickPrecision, linearMap, mathAbs, mathCeil, mathFloor, mathMax, mathMin, round
+    asc, getAcceptableTickPrecision, linearMap, mathAbs, mathCeil, mathFloor, mathLog,
+    mathMax, mathMin, round
 } from '../../util/number';
 import sliderMove from '../helper/sliderMove';
 import GlobalModel from '../../model/Global';
@@ -28,10 +29,13 @@ import ExtensionAPI from '../../core/ExtensionAPI';
 import { Dictionary, NullUndefined } from '../../util/types';
 // TODO Polar?
 import DataZoomModel from './DataZoomModel';
+import type Scale from '../../scale/Scale';
 import { AxisBaseModel } from '../../coord/AxisBaseModel';
 import { getAxisMainType, isCoordSupported, DataZoomAxisDimension } from './helper';
 import { ensureExtentAscSimply, SINGLE_REFERRING } from '../../util/model';
-import { isOrdinalScale, isTimeScale } from '../../scale/helper';
+import {
+    isLogScale, isOrdinalScale, isTimeScale, logScaleLogTick, logScalePowTick, ValueTransformLookupOpt
+} from '../../scale/helper';
 import {
     AXIS_EXTENT_INFO_BUILD_FROM_DATA_ZOOM, scaleRawExtentInfoCreate,
     ScaleRawExtentResultForZoom,
@@ -43,6 +47,68 @@ interface MinMaxSpan {
     maxSpan: number
     minValueSpan: number
     maxValueSpan: number
+}
+
+/**
+ * A matched pair of conversions between the "percent window" and the "value window".
+ * Both accept the same optional `clamp` flag as `linearMap`.
+ */
+interface PercentValueMapper {
+    percentToValue(percent: number, clamp?: boolean): number;
+    valueToPercent(value: number, clamp?: boolean): number;
+    /**
+     * Whether the logarithm mapping is in effect (rather than the linear fallback).
+     */
+    isLog: boolean;
+}
+
+const PERCENT_EXTENT = [0, 100];
+
+/**
+ * On a 'log' axis, values are laid out along the axis by their logarithm, so interpolating
+ * the value window linearly makes a window boundary at, say, 50% correspond to a position
+ * far away from the middle of the axis - the lower orders of magnitude are effectively
+ * unreachable by the slider. (See #20927.) Map through the log space in that case.
+ *
+ * The linear fallback is used for every other scale (interval/time/ordinal, including
+ * axes that declare `breaks`), and also for a 'log' scale whose raw extent is degenerate
+ * (blank axis, or a non-positive bound that `LogScale['sanitize']` conservatively let
+ * through), where the logarithm is not defined and would leak `NaN`/`Infinity` into the
+ * window. The fallback delegates to `linearMap` with the very same arguments as before,
+ * so non-log axes keep their exact previous results, including `linearMap`'s edge fast paths.
+ */
+function createPercentValueMapper(scale: Scale, dataExtent: number[]): PercentValueMapper {
+    if (isLogScale(scale)
+        && isFinite(dataExtent[0]) && isFinite(dataExtent[1])
+        && dataExtent[0] > 0 && dataExtent[1] > 0
+    ) {
+        const base = scale.base;
+        const logExtent = [
+            logScaleLogTick(dataExtent[0], base),
+            logScaleLogTick(dataExtent[1], base)
+        ];
+        // The logarithm transform is not exactly invertible by exponentiation (see `#4158`),
+        // but 0%/100% must still resolve to the exact raw extent ends - otherwise `reset` would
+        // mistake a full window for a zoomed one and pin the axis min/max via `setZoomMM`.
+        // A local lookup (the same trick as `LogScale['getTicks']`) guarantees that without
+        // depending on `LogScale`'s internal lookup, which is only filled by `scale.setExtent`,
+        // i.e. later in the pipeline than `dataZoomProcessor`.
+        const powOpt: ValueTransformLookupOpt = {lookup: {from: logExtent, to: dataExtent}};
+        return {
+            isLog: true,
+            percentToValue: (percent, clamp) => logScalePowTick(
+                linearMap(percent, PERCENT_EXTENT, logExtent, clamp), base, powOpt
+            ),
+            valueToPercent: (value, clamp) => linearMap(
+                logScaleLogTick(value, base), logExtent, PERCENT_EXTENT, clamp
+            )
+        };
+    }
+    return {
+        isLog: false,
+        percentToValue: (percent, clamp) => linearMap(percent, PERCENT_EXTENT, dataExtent, clamp),
+        valueToPercent: (value, clamp) => linearMap(value, dataExtent, PERCENT_EXTENT, clamp)
+    };
 }
 
 export interface AxisProxyWindow {
@@ -162,6 +228,9 @@ class AxisProxy {
         const dataZoomModel = this._dataZoomModel;
         const rangePropMode = dataZoomModel.getRangePropMode();
         const percentExtent = [0, 100];
+        // All the percent <-> value conversions below go through this single pair, so that the
+        // round trip stays self-consistent whichever mapping (linear or logarithm) is in effect.
+        const mapper = createPercentValueMapper(scale, dataExtent);
         const percentWindow = [] as unknown as [number, number];
         const valueWindow = [] as unknown as [number, number];
         let hasPropModeValue;
@@ -200,7 +269,7 @@ class AxisProxy {
 
             if (rangePropMode[idx] === 'percent') {
                 boundPercent == null && (boundPercent = percentExtent[idx]);
-                boundValue = linearMap(boundPercent, percentExtent, dataExtent);
+                boundValue = mapper.percentToValue(boundPercent);
                 needRound[idx] = true;
             }
             else {
@@ -219,7 +288,7 @@ class AxisProxy {
                 // Calculating `percent` from `value` may be not accurate, because
                 // This calculation can not be inverted, because all of values that
                 // are overflow the `dataExtent` will be calculated to percent '100%'
-                boundPercent = linearMap(boundValue, dataExtent, percentExtent);
+                boundPercent = mapper.valueToPercent(boundValue);
             }
 
             // fallback to extent start/end when parsed value or percent is invalid
@@ -248,14 +317,13 @@ class AxisProxy {
         //  (Currently using `minValueSpan/maxValueSpan`.)
         const spans = this._minMaxSpan;
         hasPropModeValue
-            ? restrictSet(valueWindow, percentWindow, dataExtent, percentExtent, false)
-            : restrictSet(percentWindow, valueWindow, percentExtent, dataExtent, true);
+            ? restrictSet(valueWindow, percentWindow, dataExtent, false)
+            : restrictSet(percentWindow, valueWindow, percentExtent, true);
 
         function restrictSet(
             fromWindow: number[],
             toWindow: number[],
             fromExtent: number[],
-            toExtent: number[],
             toValue: boolean
         ) {
             const suffix = toValue ? 'Span' : 'ValueSpan';
@@ -265,7 +333,9 @@ class AxisProxy {
                 spans['max' + suffix as 'maxSpan' | 'maxValueSpan']
             );
             for (let i = 0; i < 2; i++) {
-                toWindow[i] = linearMap(fromWindow[i], fromExtent, toExtent, true);
+                toWindow[i] = toValue
+                    ? mapper.percentToValue(fromWindow[i], true)
+                    : mapper.valueToPercent(fromWindow[i], true);
                 if (toValue) {
                     toWindow[i] = toWindow[i];
                     needRound[i] = true;
@@ -296,7 +366,19 @@ class AxisProxy {
             // shapes in an unexpected place and cause visual artifacts (e.g., for bar series). Although
             // theroetically that defect can be resolved by introducing extra spaces between axis min/max tick
             // and axis boundary (see `SCALE_EXTENT_KIND_MAPPING`), it's complicated and unnecessary.
-            : getAcceptableTickPrecision(valueWindow, pxSpan, 0.5);
+            : getAcceptableTickPrecision(
+                // `getAcceptableTickPrecision` assumes value is mapped to pixel linearly, which does
+                // not hold for a logarithm window - values are packed far more densely at its low end.
+                // Feeding it the whole window would yield a precision that is too coarse there
+                // (a low bound like `0.063` would be rounded to `0`, invalid on a log axis, and then
+                // clamped back to the extent end - the very symptom being fixed). So use the density
+                // at the low end, i.e. the value span that one full `pxSpan` covers there:
+                // `d(value)/d(px) * pxSpan === valueWindow[0] * ln(valueWindow[1] / valueWindow[0])`.
+                mapper.isLog
+                    ? [0, valueWindow[0] * mathAbs(mathLog(valueWindow[1] / valueWindow[0]))]
+                    : valueWindow,
+                pxSpan, 0.5
+            );
         each([[0, mathCeil], [1, mathFloor]] as const, function ([idx, ceilOrFloor]) {
             if (!needRound[idx] || !isFinite(precision)) {
                 return;
@@ -317,8 +399,8 @@ class AxisProxy {
         ensureExtentAscSimply(valueWindow);
 
         const percentInvertedWindow = [
-            linearMap(valueWindow[0], dataExtent, percentExtent, true),
-            linearMap(valueWindow[1], dataExtent, percentExtent, true),
+            mapper.valueToPercent(valueWindow[0], true),
+            mapper.valueToPercent(valueWindow[1], true),
         ] as [number, number];
         ensureExtentAscSimply(percentInvertedWindow);
 
@@ -475,22 +557,25 @@ class AxisProxy {
         const minMaxSpan = this._minMaxSpan = {} as MinMaxSpan;
         const dataZoomModel = this._dataZoomModel;
         const dataExtent = this._extent;
+        const scale = this.getAxisModel().axis.scale;
+        // Use the same mapping as `calculateDataWindow`, so that the spans handed to `sliderMove`
+        // in `restrictSet` stay consistent with the window they restrict.
+        // NOTE: Under a logarithm mapping a fixed value span has no single percent equivalent; we
+        // retain the historical `dataExtent[0]`-anchored convention (i.e., the span is measured
+        // where values are packed most densely).
+        const mapper = createPercentValueMapper(scale, dataExtent);
 
         each(['min', 'max'], function (minMax) {
             let percentSpan = dataZoomModel.get(minMax + 'Span' as 'minSpan' | 'maxSpan');
             let valueSpan = dataZoomModel.get(minMax + 'ValueSpan' as 'minValueSpan' | 'maxValueSpan');
-            valueSpan != null && (valueSpan = this.getAxisModel().axis.scale.parse(valueSpan));
+            valueSpan != null && (valueSpan = scale.parse(valueSpan));
 
             // minValueSpan and maxValueSpan has higher priority than minSpan and maxSpan
             if (valueSpan != null) {
-                percentSpan = linearMap(
-                    dataExtent[0] + valueSpan, dataExtent, [0, 100], true
-                );
+                percentSpan = mapper.valueToPercent(dataExtent[0] + valueSpan, true);
             }
             else if (percentSpan != null) {
-                valueSpan = linearMap(
-                    percentSpan, [0, 100], dataExtent, true
-                ) - dataExtent[0];
+                valueSpan = mapper.percentToValue(percentSpan, true) - dataExtent[0];
             }
 
             minMaxSpan[minMax + 'Span' as 'minSpan' | 'maxSpan'] = percentSpan;
